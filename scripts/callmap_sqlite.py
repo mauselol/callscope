@@ -34,6 +34,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import codecs
 import collections
 import json
 import os
@@ -466,441 +467,739 @@ def resolve_target(conn: sqlite3.Connection, spec: str) -> tuple[int, str]:
     raise ValueError(f"target not found in database: {spec!r}")
 
 
+_STREAM_CHUNK_SIZE = 65536
+_BATCH_SIZE = 1000
+_OPTIONAL_META_KEYS = (
+    "reloc",
+    "hook_portfolio",
+    "unwind",
+    "merged_trace",
+    "addrlib_validation",
+    "contract_report",
+)
+
+
+class _JsonStreamReader:
+    """One-value-at-a-time JSON reader over a bounded text buffer.
+
+    A single value (one array element, one summary object) is
+    materialised via `json.JSONDecoder.raw_decode`; only top-level
+    arrays/objects are streamed element-by-element, so peak memory is
+    one element plus one read chunk instead of the whole bundle.
+    """
+
+    def __init__(self, fh: Any, chunk_size: int = _STREAM_CHUNK_SIZE) -> None:
+        self._fh = fh
+        self._chunk_size = max(1, int(chunk_size))
+        self._decoder = json.JSONDecoder()
+        self._utf8 = codecs.getincrementaldecoder("utf-8")()
+        self._buf = ""
+        self._parts: list[str] = []
+        self._pos = 0
+        self._eof = False
+
+    def _fill(self, size: int | None = None) -> bool:
+        """Read up to `size` bytes into pending fragments (joined once)."""
+        if self._eof:
+            return False
+        remaining = self._chunk_size if size is None else max(1, int(size))
+        got = False
+        while remaining > 0:
+            data = self._fh.read(remaining)
+            if not data:
+                break
+            self._parts.append(self._utf8.decode(data))
+            got = True
+            remaining -= len(data)
+        if got:
+            return True
+        tail = self._utf8.decode(b"", final=True)
+        if tail:
+            self._parts.append(tail)
+        self._eof = True
+        return False
+
+    def _materialize(self) -> None:
+        if self._parts:
+            self._buf = self._buf[self._pos :] + "".join(self._parts)
+            self._pos = 0
+            self._parts = []
+        elif self._pos:
+            self._buf = self._buf[self._pos :]
+            self._pos = 0
+
+    def _error(self, msg: str) -> json.JSONDecodeError:
+        return json.JSONDecodeError(msg, self._buf, self._pos)
+
+    def peek(self) -> str | None:
+        """Next non-whitespace char (whitespace consumed), or None at EOF."""
+        while True:
+            while self._pos < len(self._buf):
+                c = self._buf[self._pos]
+                if c not in " \t\n\r":
+                    return c
+                self._pos += 1
+            if self._parts:
+                self._materialize()
+                continue
+            if self._eof:
+                return None
+            self._fill()
+
+    def expect(self, char: str) -> None:
+        if self.peek() != char:
+            raise self._error(f"Expecting {char!r} delimiter")
+        self._pos += 1
+
+    def consume_if(self, char: str) -> bool:
+        if self.peek() == char:
+            self._pos += 1
+            return True
+        return False
+
+    def parse_value(self) -> Any:
+        self.peek()
+        if self._pos >= _STREAM_CHUNK_SIZE:
+            self._materialize()
+        # Read size doubles after each incomplete attempt (reset per value),
+        # so re-decode attempts and buffer joins form a geometric series:
+        # total work stays linear in the size of this one value, and an early
+        # syntax error reaches EOF in O(log n) attempts instead of O(n).
+        want = self._chunk_size
+        while True:
+            if self._pos >= len(self._buf) and not self._parts:
+                if self._eof:
+                    # Raises the proper JSONDecodeError for truncated input.
+                    self._decoder.raw_decode(self._buf, self._pos)
+                self._fill(want)
+                want *= 2
+                continue
+            if self._parts:
+                self._materialize()
+            try:
+                obj, end = self._decoder.raw_decode(self._buf, self._pos)
+            except json.JSONDecodeError:
+                if self._eof:
+                    raise
+                self._fill(want)
+                want *= 2
+                continue
+            if end == len(self._buf) and not self._parts and not self._eof and self._buf[end - 1] not in '"]}':
+                # A number/true/false/null ending exactly at the buffer end
+                # may continue in the next chunk; re-read with lookahead.
+                self._fill(want)
+                want *= 2
+                continue
+            self._pos = end
+            return obj
+
+    def parse_key(self) -> str:
+        if self.peek() != '"':
+            raise self._error("Expecting property name enclosed in double quotes")
+        val = self.parse_value()
+        return str(val)
+
+    def sep_or_end(self, end_char: str) -> bool:
+        """After an element: consume ',' (return False) or `end_char` (True)."""
+        c = self.peek()
+        if c == ",":
+            self._pos += 1
+            return False
+        if c == end_char:
+            self._pos += 1
+            return True
+        raise self._error(f"Expecting ',' or {end_char!r} delimiter")
+
+    def skip_value(self) -> None:
+        c = self.peek()
+        if c == "[":
+            self._pos += 1
+            if self.consume_if("]"):
+                return
+            while True:
+                self.skip_value()
+                if self.sep_or_end("]"):
+                    return
+        elif c == "{":
+            self._pos += 1
+            if self.consume_if("}"):
+                return
+            while True:
+                self.parse_key()
+                self.expect(":")
+                self.skip_value()
+                if self.sep_or_end("}"):
+                    return
+        else:
+            self.parse_value()
+
+    def expect_eof(self) -> None:
+        if self.peek() is not None:
+            raise self._error("Extra data")
+
+
 def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str, Any]:
-    """Ingest a `callmap.v1` JSON bundle into a freshly indexed SQLite database."""
-    raw_text = bundle_path.read_text(encoding="utf-8")
-    bundle = json.loads(raw_text)
-    if not isinstance(bundle, dict):
-        raise ValueError("bundle JSON root must be an object")
+    """Ingest a `callmap.v1` JSON bundle into a freshly indexed SQLite database.
 
-    schema = bundle.get("schema")
-    if schema != CALLMAP_SCHEMA_V1:
-        raise ValueError(f"unsupported bundle schema {schema!r} (expected {CALLMAP_SCHEMA_V1!r})")
-
-    required_fields: tuple[tuple[str, type], ...] = (
-        ("binary_name", str),
-        ("pe_summary", dict),
-        ("image_base", int),
-        ("graph_summary", dict),
-        ("rtti_summary", dict),
-        ("functions", list),
-        ("call_edges", list),
-        ("indirect_calls", list),
-        ("classes", list),
-        ("vtables", list),
-        ("vcall_resolutions", list),
-    )
-    for field_name, expected_type in required_fields:
-        if field_name not in bundle:
-            raise ValueError(f"incomplete callmap.v1 bundle: missing required field {field_name!r}")
-        val = bundle[field_name]
-        if expected_type is int:
-            if not isinstance(val, int) or isinstance(val, bool):
-                raise ValueError(
-                    f"invalid callmap.v1 bundle: field {field_name!r} must be an integer"
-                )
-        elif not isinstance(val, expected_type):
-            raise ValueError(
-                f"invalid callmap.v1 bundle: field {field_name!r} must be a {expected_type.__name__}"
-            )
-    if "symbols" in bundle and bundle["symbols"] is not None and not isinstance(bundle["symbols"], dict):
-        raise ValueError("invalid callmap.v1 bundle: field 'symbols' must be an object")
-    if "hook_audits" in bundle and bundle["hook_audits"] is not None and not isinstance(bundle["hook_audits"], list):
-        raise ValueError("invalid callmap.v1 bundle: field 'hook_audits' must be a list")
-
-    binary_name = bundle["binary_name"]
-    image_base = int(bundle["image_base"])
-    graph_summary = bundle["graph_summary"]
-    rtti_summary = bundle["rtti_summary"]
-    symbols_raw = bundle.get("symbols") or {}
-    functions_raw = bundle["functions"]
-    call_edges_raw = bundle["call_edges"]
-    indirect_calls_raw = bundle["indirect_calls"]
-    classes_raw = bundle["classes"]
-    vtables_raw = bundle["vtables"]
-    vcall_resolutions_raw = bundle["vcall_resolutions"]
-    hook_audits_raw = bundle.get("hook_audits") or []
-
-    # Verify top-level list lengths match their declared summary counts (allowing 0 when
-    # both the list and declared summary count agree, so truncated/corrupted bundles
-    # never silently overwrite a valid cache).
-    count_checks: tuple[tuple[str, dict[str, Any], str, list[Any]], ...] = (
-        ("graph_summary", graph_summary, "function_count", functions_raw),
-        ("graph_summary", graph_summary, "call_edge_count", call_edges_raw),
-        ("graph_summary", graph_summary, "indirect_call_count", indirect_calls_raw),
-        ("rtti_summary", rtti_summary, "class_count", classes_raw),
-        ("rtti_summary", rtti_summary, "vtable_count", vtables_raw),
-        ("rtti_summary", rtti_summary, "vcall_count", vcall_resolutions_raw),
-    )
-    for summary_name, summary_obj, count_key, items in count_checks:
-        if count_key not in summary_obj or summary_obj[count_key] is None:
-            raise ValueError(
-                f"invalid callmap.v1 bundle: missing required summary count `{summary_name}.{count_key}`"
-            )
-        declared = summary_obj[count_key]
-        if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0:
-            raise ValueError(
-                f"invalid callmap.v1 bundle: {summary_name}.{count_key} must be a non-negative integer"
-            )
-        if len(items) != declared:
-            raise ValueError(
-                f"inconsistent callmap.v1 bundle: {summary_name}.{count_key}={declared} "
-                f"but list contains {len(items)} item(s)"
-            )
-
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{db_path.name}.",
-        suffix=".tmp",
-        dir=str(db_path.parent),
-    )
-    os.close(fd)
-    tmp_path = pathlib.Path(tmp_name)
-    conn = sqlite3.connect(str(tmp_path))
+    Streams the bundle element-by-element (see `_JsonStreamReader`) and inserts
+    in bounded batches, so peak memory is one top-level element plus one batch
+    rather than the whole file as text + objects + per-section row lists.
+    Everything is written to a temp database first and atomically replaced
+    only after the whole bundle (including summary counts) validates, so a
+    malformed/truncated bundle never leaves a half-written database.
+    """
+    # Open first: a missing bundle must fail before touching the destination.
+    fh = bundle_path.open("rb")
+    tmp_path: pathlib.Path | None = None
+    conn: sqlite3.Connection | None = None
+    spill_vtables: Any = None
+    spill_hooks: Any = None
     try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{db_path.name}.",
+            suffix=".tmp",
+            dir=str(db_path.parent),
+        )
+        os.close(fd)
+        tmp_path = pathlib.Path(tmp_name)
+        conn = sqlite3.connect(str(tmp_path))
+        reader = _JsonStreamReader(fh, _STREAM_CHUNK_SIZE)
+
+        counters: dict[str, int] = {
+            "symbols": 0, "functions": 0, "call_edges": 0, "indirect_calls": 0,
+            "classes": 0, "vtables": 0, "vtable_slots": 0, "vcall_resolutions": 0,
+            "hook_audits": 0, "strings": 0,
+        }
+        seen: set[str] = set()
+        state: dict[str, bool] = {
+            "vtables_nonempty": False, "classes_seen": False, "fallback_pending": False,
+        }
+        top_vtable_count = 0
+        schema_val: Any = None
+        binary_name: str | None = None
+        image_base_val: int | None = None
+        pe_summary_json: str | None = None
+        graph_summary_json: str | None = None
+        rtti_summary_json: str | None = None
+        graph_summary_obj: dict[str, Any] = {}
+        rtti_summary_obj: dict[str, Any] = {}
+        optional_json: dict[str, str] = {}
+
+        def _flush(sql: str, rows: list[tuple[Any, ...]]) -> None:
+            if rows:
+                conn.executemany(sql, rows)  # type: ignore[union-attr]
+                rows.clear()
+
+        def _begin_array(field: str, *, allow_null: bool = False) -> bool:
+            """Consume '['; return True if the array is empty (']' consumed)."""
+            if reader.peek() == "[":
+                reader.expect("[")
+                return reader.consume_if("]")
+            val = reader.parse_value()
+            if val is None and allow_null:
+                return True
+            raise ValueError(f"invalid callmap.v1 bundle: field '{field}' must be a list")
+
+        def _begin_object(field: str) -> bool:
+            """Consume '{'; return True if empty. `null` also counts (symbols)."""
+            if reader.peek() == "{":
+                reader.expect("{")
+                return reader.consume_if("}")
+            val = reader.parse_value()
+            if val is None:
+                return True
+            raise ValueError(f"invalid callmap.v1 bundle: field '{field}' must be an object")
+
+        def _insert_vtable(vt: dict[str, Any], vt_rows: list[tuple[Any, ...]], slot_rows: list[tuple[Any, ...]]) -> None:
+            vtable_rva = int(vt["vtable_rva"])
+            class_name = str(vt["class_name"])
+            suboff = int(vt.get("subobject_offset", 0))
+            is_primary = 1 if vt.get("is_primary", suboff == 0) else 0
+            base_subobject = str(vt["base_subobject"]) if vt.get("base_subobject") is not None else None
+            slots = vt.get("slots") or []
+            vt_rows.append((
+                vtable_rva, class_name, str(vt.get("mangled_class_name", "")),
+                int(vt.get("col_rva", 0)), suboff, int(vt.get("cd_offset", 0)),
+                is_primary, base_subobject, len(slots),
+            ))
+            counters["vtables"] += 1
+            for sl in slots:
+                slot_rows.append((
+                    vtable_rva, int(sl["index"]),
+                    int(sl.get("byte_offset", int(sl["index"]) * 8)),
+                    int(sl["func_rva"]), 1 if sl.get("is_pure_stub") else 0,
+                    int(sl["adjustor_delta"]) if sl.get("adjustor_delta") is not None else None,
+                    int(sl.get("resolved_target_rva", sl["func_rva"])),
+                    class_name, suboff, is_primary, base_subobject,
+                ))
+                counters["vtable_slots"] += 1
+
+        _FUNC_SQL = """
+            INSERT INTO functions(
+                primary_rva, name, display_name, primary_end, chunk_count, chunks_json,
+                size_bytes, insn_count, is_leaf_inferred, is_thunk, has_cold_chunks,
+                icf_group_id, prolog_size, stack_alloc_bytes, has_ehandler, eh_kind,
+                callers_count, callees_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        _EDGE_SQL = """
+            INSERT INTO call_edges(
+                caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk,
+                import_iat_rva, import_dll, import_name, import_ordinal, import_display
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        _IND_SQL = """
+            INSERT INTO indirect_calls(
+                caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """
+        _CLASS_SQL = """
+            INSERT OR REPLACE INTO classes(
+                demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva,
+                attributes, has_multiple_inheritance, has_virtual_inheritance,
+                direct_bases_json, derived_classes_json, bases_json,
+                ctors_json, dtors_json, vtable_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        _VCALL_SQL = """
+            INSERT OR REPLACE INTO vcall_resolutions(
+                site_rva, caller_rva, slot_offset, slot_index, base_reg,
+                is_tail, confidence, narrowed_class, narrowed_classes_json,
+                narrowed_roots_json, candidate_count, candidates_truncated, candidates_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+
+        _VT_SQL = """
+            INSERT OR REPLACE INTO vtables(
+                vtable_rva, class_name, mangled_class_name, col_rva,
+                subobject_offset, cd_offset, is_primary, base_subobject, slot_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        _SLOT_SQL = """
+            INSERT OR REPLACE INTO vtable_slots(
+                vtable_rva, slot_index, byte_offset, func_rva, is_pure_stub,
+                adjustor_delta, resolved_target_rva, class_name,
+                subobject_offset, is_primary, base_subobject
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+
+        def _replay_fallback_vtables() -> None:
+            # Top-level vtables was empty: fall back to classes[*].vtables,
+            # spilled to disk while streaming classes (the spill file is
+            # only replayed when needed, discarded otherwise).
+            nonlocal spill_vtables
+            if spill_vtables is None:
+                return
+            vt_rows: list[tuple[Any, ...]] = []
+            slot_rows: list[tuple[Any, ...]] = []
+            spill_vtables.flush()
+            spill_vtables.seek(0)
+            for line in spill_vtables:
+                if line.strip():
+                    _insert_vtable(json.loads(line), vt_rows, slot_rows)
+                    if len(slot_rows) >= _BATCH_SIZE:
+                        _flush(_VT_SQL, vt_rows)
+                        _flush(_SLOT_SQL, slot_rows)
+            _flush(_VT_SQL, vt_rows)
+            _flush(_SLOT_SQL, slot_rows)
+
+        _HOOK_SQL = """
+            INSERT OR REPLACE INTO hook_audits(
+                target_rva, target_va, func_primary_rva, is_mid_function,
+                overall_verdict, recommended_strategy, export_names_json,
+                signature_pattern, signature_is_unique, signature_match_count,
+                detour_5b_verdict, detour_14b_verdict,
+                reloc_5b_count, reloc_14b_count,
+                branch_hazard_5b_count, branch_hazard_14b_count,
+                splits_prolog, has_non_standard_abi, report_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+
+        def _insert_hook(ha: dict[str, Any], hook_rows: list[tuple[Any, ...]]) -> None:
+            d5 = ha.get("detour_5b")
+            d14 = ha.get("detour_14b")
+            sig = ha.get("signature")
+            splits_prolog = bool(
+                (d5 and (d5.get("unwind") or {}).get("splits_prolog"))
+                or (d14 and (d14.get("unwind") or {}).get("splits_prolog"))
+            )
+            non_std_abi = bool(
+                (d5 and (d5.get("liveness") or {}).get("has_non_standard_abi"))
+                or (d14 and (d14.get("liveness") or {}).get("has_non_standard_abi"))
+            )
+            if "target_va" in ha:
+                target_va = int(ha["target_va"])
+            else:
+                target_va = int(image_base_val or 0) + int(ha["target_rva"])
+            hook_rows.append((
+                int(ha["target_rva"]), target_va,
+                int(ha["func_primary_rva"]) if ha.get("func_primary_rva") is not None else None,
+                1 if ha.get("is_mid_function") else 0,
+                str(ha.get("overall_verdict", "NotApplicable")),
+                str(ha["recommended_strategy"]) if ha.get("recommended_strategy") is not None else None,
+                json.dumps(ha.get("export_names") or [], separators=(",", ":")),
+                str(sig["pattern"]) if sig and sig.get("pattern") is not None else None,
+                (1 if sig.get("is_unique") else 0) if sig is not None else None,
+                int(sig["match_count"]) if sig and sig.get("match_count") is not None else None,
+                str(d5["verdict"]) if d5 and d5.get("verdict") is not None else None,
+                str(d14["verdict"]) if d14 and d14.get("verdict") is not None else None,
+                len(d5.get("reloc_patches") or []) if d5 else 0,
+                len(d14.get("reloc_patches") or []) if d14 else 0,
+                len(d5.get("branch_hazards") or []) if d5 else 0,
+                len(d14.get("branch_hazards") or []) if d14 else 0,
+                1 if splits_prolog else 0,
+                1 if non_std_abi else 0,
+                json.dumps(ha, separators=(",", ":")),
+            ))
+            counters["hook_audits"] += 1
+
         conn.execute("PRAGMA synchronous = OFF")
         conn.execute("PRAGMA journal_mode = MEMORY")
         conn.executescript(SCHEMA_DDL)
 
         with conn:
-            # 1. meta
+            if reader.peek() != "{":
+                if reader.peek() is None:
+                    reader.parse_value()  # truncated/empty: raises JSONDecodeError
+                raise ValueError("bundle JSON root must be an object")
+            reader.expect("{")
+            if not reader.consume_if("}"):
+                while True:
+                    key = reader.parse_key()
+                    reader.expect(":")
+                    if key in seen:
+                        raise ValueError(f"duplicate top-level key in callmap.v1 bundle: {key!r}")
+                    seen.add(key)
+
+                    if key == "schema":
+                        schema_val = reader.parse_value()
+                    elif key == "binary_name":
+                        val = reader.parse_value()
+                        if not isinstance(val, str):
+                            raise ValueError("invalid callmap.v1 bundle: field 'binary_name' must be a str")
+                        binary_name = val
+                    elif key == "pe_summary":
+                        val = reader.parse_value()
+                        if not isinstance(val, dict):
+                            raise ValueError("invalid callmap.v1 bundle: field 'pe_summary' must be a dict")
+                        pe_summary_json = json.dumps(val or {}, sort_keys=True)
+                    elif key == "image_base":
+                        val = reader.parse_value()
+                        if not isinstance(val, int) or isinstance(val, bool):
+                            raise ValueError("invalid callmap.v1 bundle: field 'image_base' must be an integer")
+                        image_base_val = int(val)
+                    elif key == "graph_summary":
+                        val = reader.parse_value()
+                        if not isinstance(val, dict):
+                            raise ValueError("invalid callmap.v1 bundle: field 'graph_summary' must be a dict")
+                        graph_summary_obj = val
+                        graph_summary_json = json.dumps(val or {}, sort_keys=True)
+                    elif key == "rtti_summary":
+                        val = reader.parse_value()
+                        if not isinstance(val, dict):
+                            raise ValueError("invalid callmap.v1 bundle: field 'rtti_summary' must be a dict")
+                        rtti_summary_obj = val
+                        rtti_summary_json = json.dumps(val or {}, sort_keys=True)
+                    elif key in _OPTIONAL_META_KEYS:
+                        val = reader.parse_value()
+                        if val is not None:
+                            optional_json[key] = json.dumps(val, sort_keys=True)
+                    elif key == "symbols":
+                        sym_rows: list[tuple[Any, ...]] = []
+                        if not _begin_object("symbols"):
+                            while True:
+                                sym_key = reader.parse_key()
+                                reader.expect(":")
+                                sym_val = reader.parse_value()
+                                if sym_val is not None:
+                                    sym_rows.append((_parse_int_key(sym_key), str(sym_val)))
+                                    counters["symbols"] += 1
+                                    if len(sym_rows) >= _BATCH_SIZE:
+                                        _flush("INSERT OR REPLACE INTO symbols(rva, name) VALUES (?, ?)", sym_rows)
+                                if reader.sep_or_end("}"):
+                                    break
+                        _flush("INSERT OR REPLACE INTO symbols(rva, name) VALUES (?, ?)", sym_rows)
+                    elif key == "functions":
+                        func_rows: list[tuple[Any, ...]] = []
+                        string_rows: list[tuple[int, str, str]] = []
+                        if not _begin_array("functions"):
+                            while True:
+                                fn = reader.parse_value()
+                                primary_rva = int(fn["primary_rva"])
+                                name = fn.get("name")
+                                chunks = fn.get("chunks") or []
+                                func_rows.append((
+                                    primary_rva,
+                                    str(name) if name is not None else None,
+                                    str(name) if name else f"sub_{primary_rva:x}",
+                                    int(chunks[0]["end"]) if chunks else primary_rva,
+                                    len(chunks),
+                                    json.dumps(chunks, separators=(",", ":")),
+                                    int(fn.get("size_bytes", 0)), int(fn.get("insn_count", 0)),
+                                    1 if fn.get("is_leaf_inferred") else 0,
+                                    1 if fn.get("is_thunk") else 0,
+                                    1 if fn.get("has_cold_chunks") else 0,
+                                    int(fn["icf_group_id"]) if fn.get("icf_group_id") is not None else None,
+                                    int(fn.get("prolog_size", 0)),
+                                    int(fn.get("stack_alloc_bytes", 0)),
+                                    1 if fn.get("has_ehandler") else 0,
+                                    str(fn.get("eh_kind", "None")),
+                                    int(fn.get("callers_count", 0)), int(fn.get("callees_count", 0)),
+                                ))
+                                counters["functions"] += 1
+                                for s_val in fn.get("strings") or []:
+                                    s_str = str(s_val)
+                                    string_rows.append((primary_rva, s_str, s_str.lower()))
+                                    counters["strings"] += 1
+                                if len(func_rows) >= _BATCH_SIZE:
+                                    _flush(_FUNC_SQL, func_rows)
+                                if len(string_rows) >= _BATCH_SIZE:
+                                    _flush("INSERT INTO strings(func_rva, value, value_lower) VALUES (?, ?, ?)", string_rows)
+                                if reader.sep_or_end("]"):
+                                    break
+                        _flush(_FUNC_SQL, func_rows)
+                        _flush("INSERT INTO strings(func_rva, value, value_lower) VALUES (?, ?, ?)", string_rows)
+                    elif key == "call_edges":
+                        edge_rows: list[tuple[Any, ...]] = []
+                        if not _begin_array("call_edges"):
+                            while True:
+                                edge = reader.parse_value()
+                                imp = edge.get("import")
+                                edge_rows.append((
+                                    int(edge["caller_rva"]), int(edge["site_rva"]),
+                                    int(edge.get("raw_target_rva", edge["callee_rva"])),
+                                    int(edge["callee_rva"]), str(edge.get("kind", "DirectCall")),
+                                    1 if edge.get("via_thunk") else 0,
+                                    int(imp["iat_rva"]) if imp and imp.get("iat_rva") is not None else None,
+                                    str(imp["dll"]) if imp and imp.get("dll") is not None else None,
+                                    str(imp["name"]) if imp and imp.get("name") is not None else None,
+                                    int(imp["ordinal"]) if imp and imp.get("ordinal") is not None else None,
+                                    _format_import_display(imp),
+                                ))
+                                counters["call_edges"] += 1
+                                if len(edge_rows) >= _BATCH_SIZE:
+                                    _flush(_EDGE_SQL, edge_rows)
+                                if reader.sep_or_end("]"):
+                                    break
+                        _flush(_EDGE_SQL, edge_rows)
+                    elif key == "indirect_calls":
+                        ind_rows: list[tuple[Any, ...]] = []
+                        if not _begin_array("indirect_calls"):
+                            while True:
+                                ic = reader.parse_value()
+                                ind_rows.append((
+                                    int(ic["caller_rva"]), int(ic["site_rva"]),
+                                    str(ic.get("kind", "OtherMem")),
+                                    str(ic["base_reg"]) if ic.get("base_reg") is not None else None,
+                                    int(ic["slot_offset"]) if ic.get("slot_offset") is not None else None,
+                                    int(ic["rip_target"]) if ic.get("rip_target") is not None else None,
+                                    1 if ic.get("is_tail") else 0,
+                                ))
+                                counters["indirect_calls"] += 1
+                                if len(ind_rows) >= _BATCH_SIZE:
+                                    _flush(_IND_SQL, ind_rows)
+                                if reader.sep_or_end("]"):
+                                    break
+                        _flush(_IND_SQL, ind_rows)
+                    elif key == "classes":
+                        state["classes_seen"] = True
+                        spill_needed = not state["vtables_nonempty"]
+                        class_rows: list[tuple[Any, ...]] = []
+                        if not _begin_array("classes"):
+                            while True:
+                                cls = reader.parse_value()
+                                attrs = int(cls.get("attributes", 0))
+                                class_rows.append((
+                                    str(cls["demangled_name"]), str(cls.get("mangled_name", "")),
+                                    int(cls.get("type_descriptor_rva", 0)), int(cls.get("hierarchy_rva", 0)),
+                                    attrs, 1 if (attrs & CHD_MULTINH) else 0,
+                                    1 if (attrs & CHD_VIRTINH) else 0,
+                                    json.dumps(cls.get("direct_bases") or [], separators=(",", ":")),
+                                    json.dumps(cls.get("derived_classes") or [], separators=(",", ":")),
+                                    json.dumps(cls.get("bases") or [], separators=(",", ":")),
+                                    json.dumps(cls.get("ctors") or [], separators=(",", ":")),
+                                    json.dumps(cls.get("dtors") or [], separators=(",", ":")),
+                                    len(cls.get("vtables") or []),
+                                ))
+                                counters["classes"] += 1
+                                if spill_needed and cls.get("vtables"):
+                                    if spill_vtables is None:
+                                        spill_vtables = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+                                    for vt_item in cls.get("vtables") or []:
+                                        spill_vtables.write(json.dumps(vt_item) + "\n")
+                                if len(class_rows) >= _BATCH_SIZE:
+                                    _flush(_CLASS_SQL, class_rows)
+                                if reader.sep_or_end("]"):
+                                    break
+                        _flush(_CLASS_SQL, class_rows)
+                        # Fallback replay is deferred until after count validation
+                        # below, matching the old validate-then-convert order.
+                    elif key == "vtables":
+                        vt_rows: list[tuple[Any, ...]] = []
+                        slot_rows: list[tuple[Any, ...]] = []
+                        if _begin_array("vtables"):
+                            state["fallback_pending"] = True
+                        else:
+                            state["vtables_nonempty"] = True
+                            while True:
+                                vt = reader.parse_value()
+                                top_vtable_count += 1
+                                _insert_vtable(vt, vt_rows, slot_rows)
+                                if len(slot_rows) >= _BATCH_SIZE:
+                                    _flush(_VT_SQL, vt_rows)
+                                    _flush(_SLOT_SQL, slot_rows)
+                                if reader.sep_or_end("]"):
+                                    break
+                            _flush(_VT_SQL, vt_rows)
+                            _flush(_SLOT_SQL, slot_rows)
+                    elif key == "vcall_resolutions":
+                        vcall_rows: list[tuple[Any, ...]] = []
+                        if not _begin_array("vcall_resolutions"):
+                            while True:
+                                vc = reader.parse_value()
+                                cands = vc.get("candidates") or []
+                                raw_roots_in = vc.get("narrowed_classes") or []
+                                if not raw_roots_in and vc.get("narrowed_class") is not None:
+                                    raw_roots = [str(vc["narrowed_class"])]
+                                else:
+                                    raw_roots = [str(r) for r in raw_roots_in]
+                                raw_scopes_in = vc.get("narrowed_roots") or []
+                                if raw_scopes_in:
+                                    raw_scopes = [{
+                                        "class_name": str(s["class_name"]),
+                                        "subobject_offset": (
+                                            int(s["subobject_offset"])
+                                            if s.get("subobject_offset") is not None else None
+                                        ),
+                                    } for s in raw_scopes_in]
+                                else:
+                                    raw_scopes = [
+                                        {"class_name": name, "subobject_offset": None}
+                                        for name in raw_roots
+                                    ]
+                                vcall_rows.append((
+                                    int(vc["site_rva"]), int(vc["caller_rva"]),
+                                    int(vc.get("slot_offset", 0)), int(vc.get("slot_index", 0)),
+                                    str(vc["base_reg"]) if vc.get("base_reg") is not None else None,
+                                    1 if vc.get("is_tail") else 0,
+                                    str(vc.get("confidence", "SlotWide")),
+                                    str(vc["narrowed_class"]) if vc.get("narrowed_class") is not None else None,
+                                    json.dumps(raw_roots, separators=(",", ":")),
+                                    json.dumps(raw_scopes, separators=(",", ":")),
+                                    max(int(vc.get("total_candidate_count") or 0), len(cands)),
+                                    1 if vc.get("candidates_truncated") else 0,
+                                    json.dumps(cands, separators=(",", ":")),
+                                ))
+                                counters["vcall_resolutions"] += 1
+                                if len(vcall_rows) >= _BATCH_SIZE:
+                                    _flush(_VCALL_SQL, vcall_rows)
+                                if reader.sep_or_end("]"):
+                                    break
+                        _flush(_VCALL_SQL, vcall_rows)
+                    elif key == "hook_audits":
+                        hook_rows: list[tuple[Any, ...]] = []
+                        if not _begin_array("hook_audits", allow_null=True):
+                            while True:
+                                ha = reader.parse_value()
+                                if "target_va" not in ha and "image_base" not in seen:
+                                    # Key order: image_base not parsed yet, and the
+                                    # default target VA needs it; spill and convert
+                                    # after the whole bundle has been read.
+                                    if spill_hooks is None:
+                                        spill_hooks = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+                                    spill_hooks.write(json.dumps(ha) + "\n")
+                                else:
+                                    _insert_hook(ha, hook_rows)
+                                    if len(hook_rows) >= _BATCH_SIZE:
+                                        _flush(_HOOK_SQL, hook_rows)
+                                if reader.sep_or_end("]"):
+                                    break
+                        _flush(_HOOK_SQL, hook_rows)
+                    else:
+                        reader.skip_value()
+
+                    if reader.sep_or_end("}"):
+                        break
+            reader.expect_eof()
+
+            # Whole bundle parsed: validate schema/required/counts exactly as
+            # before (inside the transaction, temp DB discarded on failure).
+            if schema_val != CALLMAP_SCHEMA_V1:
+                raise ValueError(f"unsupported bundle schema {schema_val!r} (expected {CALLMAP_SCHEMA_V1!r})")
+            for field_name in (
+                "binary_name", "pe_summary", "image_base", "graph_summary", "rtti_summary",
+                "functions", "call_edges", "indirect_calls", "classes", "vtables", "vcall_resolutions",
+            ):
+                if field_name not in seen:
+                    raise ValueError(f"incomplete callmap.v1 bundle: missing required field {field_name!r}")
+            for summary_name, summary_obj, count_key, actual in (
+                ("graph_summary", graph_summary_obj, "function_count", counters["functions"]),
+                ("graph_summary", graph_summary_obj, "call_edge_count", counters["call_edges"]),
+                ("graph_summary", graph_summary_obj, "indirect_call_count", counters["indirect_calls"]),
+                ("rtti_summary", rtti_summary_obj, "class_count", counters["classes"]),
+                ("rtti_summary", rtti_summary_obj, "vtable_count", top_vtable_count),
+                ("rtti_summary", rtti_summary_obj, "vcall_count", counters["vcall_resolutions"]),
+            ):
+                if count_key not in summary_obj or summary_obj[count_key] is None:
+                    raise ValueError(
+                        f"invalid callmap.v1 bundle: missing required summary count `{summary_name}.{count_key}`"
+                    )
+                declared = summary_obj[count_key]
+                if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0:
+                    raise ValueError(
+                        f"invalid callmap.v1 bundle: {summary_name}.{count_key} must be a non-negative integer"
+                    )
+                if actual != declared:
+                    raise ValueError(
+                        f"inconsistent callmap.v1 bundle: {summary_name}.{count_key}={declared} "
+                        f"but list contains {actual} item(s)"
+                    )
+
+            if state["fallback_pending"] and state["classes_seen"]:
+                _replay_fallback_vtables()
+
+            if spill_hooks is not None:
+                hook_rows = []
+                spill_hooks.flush()
+                spill_hooks.seek(0)
+                for line in spill_hooks:
+                    if line.strip():
+                        _insert_hook(json.loads(line), hook_rows)
+                        if len(hook_rows) >= _BATCH_SIZE:
+                            _flush(_HOOK_SQL, hook_rows)
+                _flush(_HOOK_SQL, hook_rows)
+
             meta_rows: list[tuple[str, str]] = [
                 ("cache_schema", SQLITE_CACHE_SCHEMA_V1),
-                ("schema", str(schema)),
-                ("binary_name", binary_name),
-                ("image_base", str(image_base)),
-                ("image_base_hex", f"0x{image_base:x}"),
+                ("schema", str(schema_val)),
+                ("binary_name", binary_name or ""),
+                ("image_base", str(image_base_val)),
+                ("image_base_hex", f"0x{image_base_val:x}"),
                 ("source_bundle", bundle_path.name),
-                ("pe_summary_json", json.dumps(bundle.get("pe_summary") or {}, sort_keys=True)),
-                ("graph_summary_json", json.dumps(bundle.get("graph_summary") or {}, sort_keys=True)),
-                ("rtti_summary_json", json.dumps(bundle.get("rtti_summary") or {}, sort_keys=True)),
+                ("pe_summary_json", pe_summary_json or "{}"),
+                ("graph_summary_json", graph_summary_json or "{}"),
+                ("rtti_summary_json", rtti_summary_json or "{}"),
             ]
-            for opt_key in (
-                "reloc",
-                "hook_portfolio",
-                "unwind",
-                "merged_trace",
-                "addrlib_validation",
-                "contract_report",
-            ):
-                opt_val = bundle.get(opt_key)
-                if opt_val is not None:
-                    meta_rows.append((f"{opt_key}_json", json.dumps(opt_val, sort_keys=True)))
+            for opt_key in _OPTIONAL_META_KEYS:
+                if opt_key in optional_json:
+                    meta_rows.append((f"{opt_key}_json", optional_json[opt_key]))
             conn.executemany("INSERT INTO meta(key, value) VALUES (?, ?)", meta_rows)
-
-            # 2. symbols
-            sym_rows: list[tuple[int, str]] = []
-            if isinstance(symbols_raw, dict):
-                for k, v in symbols_raw.items():
-                    if v is None:
-                        continue
-                    sym_rows.append((_parse_int_key(k), str(v)))
-            conn.executemany("INSERT OR REPLACE INTO symbols(rva, name) VALUES (?, ?)", sym_rows)
-
-            # 3. functions + strings
-            func_rows: list[tuple[Any, ...]] = []
-            string_rows: list[tuple[int, str, str]] = []
-            for fn in functions_raw:
-                primary_rva = int(fn["primary_rva"])
-                name = fn.get("name")
-                display_name = str(name) if name else f"sub_{primary_rva:x}"
-                chunks = fn.get("chunks") or []
-                primary_end = int(chunks[0]["end"]) if chunks else primary_rva
-                func_rows.append((
-                    primary_rva,
-                    str(name) if name is not None else None,
-                    display_name,
-                    primary_end,
-                    len(chunks),
-                    json.dumps(chunks, separators=(",", ":")),
-                    int(fn.get("size_bytes", 0)),
-                    int(fn.get("insn_count", 0)),
-                    1 if fn.get("is_leaf_inferred") else 0,
-                    1 if fn.get("is_thunk") else 0,
-                    1 if fn.get("has_cold_chunks") else 0,
-                    int(fn["icf_group_id"]) if fn.get("icf_group_id") is not None else None,
-                    int(fn.get("prolog_size", 0)),
-                    int(fn.get("stack_alloc_bytes", 0)),
-                    1 if fn.get("has_ehandler") else 0,
-                    str(fn.get("eh_kind", "None")),
-                    int(fn.get("callers_count", 0)),
-                    int(fn.get("callees_count", 0)),
-                ))
-                for s_val in fn.get("strings") or []:
-                    s_str = str(s_val)
-                    string_rows.append((primary_rva, s_str, s_str.lower()))
-
-            conn.executemany(
-                """
-                INSERT INTO functions(
-                    primary_rva, name, display_name, primary_end, chunk_count, chunks_json,
-                    size_bytes, insn_count, is_leaf_inferred, is_thunk, has_cold_chunks,
-                    icf_group_id, prolog_size, stack_alloc_bytes, has_ehandler, eh_kind,
-                    callers_count, callees_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                func_rows,
-            )
-            conn.executemany(
-                "INSERT INTO strings(func_rva, value, value_lower) VALUES (?, ?, ?)",
-                string_rows,
-            )
-
-            # 4. call_edges
-            edge_rows: list[tuple[Any, ...]] = []
-            for edge in call_edges_raw:
-                imp = edge.get("import")
-                edge_rows.append((
-                    int(edge["caller_rva"]),
-                    int(edge["site_rva"]),
-                    int(edge.get("raw_target_rva", edge["callee_rva"])),
-                    int(edge["callee_rva"]),
-                    str(edge.get("kind", "DirectCall")),
-                    1 if edge.get("via_thunk") else 0,
-                    int(imp["iat_rva"]) if imp and imp.get("iat_rva") is not None else None,
-                    str(imp["dll"]) if imp and imp.get("dll") is not None else None,
-                    str(imp["name"]) if imp and imp.get("name") is not None else None,
-                    int(imp["ordinal"]) if imp and imp.get("ordinal") is not None else None,
-                    _format_import_display(imp),
-                ))
-            conn.executemany(
-                """
-                INSERT INTO call_edges(
-                    caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk,
-                    import_iat_rva, import_dll, import_name, import_ordinal, import_display
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                edge_rows,
-            )
-
-            # 5. indirect_calls
-            ind_rows: list[tuple[Any, ...]] = []
-            for ic in indirect_calls_raw:
-                ind_rows.append((
-                    int(ic["caller_rva"]),
-                    int(ic["site_rva"]),
-                    str(ic.get("kind", "OtherMem")),
-                    str(ic["base_reg"]) if ic.get("base_reg") is not None else None,
-                    int(ic["slot_offset"]) if ic.get("slot_offset") is not None else None,
-                    int(ic["rip_target"]) if ic.get("rip_target") is not None else None,
-                    1 if ic.get("is_tail") else 0,
-                ))
-            conn.executemany(
-                """
-                INSERT INTO indirect_calls(
-                    caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                ind_rows,
-            )
-
-            # 6. classes
-            class_rows: list[tuple[Any, ...]] = []
-            for cls in classes_raw:
-                attrs = int(cls.get("attributes", 0))
-                class_rows.append((
-                    str(cls["demangled_name"]),
-                    str(cls.get("mangled_name", "")),
-                    int(cls.get("type_descriptor_rva", 0)),
-                    int(cls.get("hierarchy_rva", 0)),
-                    attrs,
-                    1 if (attrs & CHD_MULTINH) else 0,
-                    1 if (attrs & CHD_VIRTINH) else 0,
-                    json.dumps(cls.get("direct_bases") or [], separators=(",", ":")),
-                    json.dumps(cls.get("derived_classes") or [], separators=(",", ":")),
-                    json.dumps(cls.get("bases") or [], separators=(",", ":")),
-                    json.dumps(cls.get("ctors") or [], separators=(",", ":")),
-                    json.dumps(cls.get("dtors") or [], separators=(",", ":")),
-                    len(cls.get("vtables") or []),
-                ))
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO classes(
-                    demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva,
-                    attributes, has_multiple_inheritance, has_virtual_inheritance,
-                    direct_bases_json, derived_classes_json, bases_json,
-                    ctors_json, dtors_json, vtable_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                class_rows,
-            )
-
-            # 7. vtables & vtable_slots (also collect from classes[*].vtables if top-level vtables is empty)
-            vt_list = list(vtables_raw)
-            if not vt_list and classes_raw:
-                for cls in classes_raw:
-                    vt_list.extend(cls.get("vtables") or [])
-
-            vt_rows: list[tuple[Any, ...]] = []
-            slot_rows: list[tuple[Any, ...]] = []
-            for vt in vt_list:
-                vtable_rva = int(vt["vtable_rva"])
-                class_name = str(vt["class_name"])
-                suboff = int(vt.get("subobject_offset", 0))
-                is_primary = 1 if vt.get("is_primary", suboff == 0) else 0
-                base_subobject = str(vt["base_subobject"]) if vt.get("base_subobject") is not None else None
-                slots = vt.get("slots") or []
-                vt_rows.append((
-                    vtable_rva,
-                    class_name,
-                    str(vt.get("mangled_class_name", "")),
-                    int(vt.get("col_rva", 0)),
-                    suboff,
-                    int(vt.get("cd_offset", 0)),
-                    is_primary,
-                    base_subobject,
-                    len(slots),
-                ))
-                for sl in slots:
-                    slot_rows.append((
-                        vtable_rva,
-                        int(sl["index"]),
-                        int(sl.get("byte_offset", int(sl["index"]) * 8)),
-                        int(sl["func_rva"]),
-                        1 if sl.get("is_pure_stub") else 0,
-                        int(sl["adjustor_delta"]) if sl.get("adjustor_delta") is not None else None,
-                        int(sl.get("resolved_target_rva", sl["func_rva"])),
-                        class_name,
-                        suboff,
-                        is_primary,
-                        base_subobject,
-                    ))
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO vtables(
-                    vtable_rva, class_name, mangled_class_name, col_rva,
-                    subobject_offset, cd_offset, is_primary, base_subobject, slot_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                vt_rows,
-            )
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO vtable_slots(
-                    vtable_rva, slot_index, byte_offset, func_rva, is_pure_stub,
-                    adjustor_delta, resolved_target_rva, class_name,
-                    subobject_offset, is_primary, base_subobject
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                slot_rows,
-            )
-
-            # 8. vcall_resolutions
-            vcall_rows: list[tuple[Any, ...]] = []
-            for vc in vcall_resolutions_raw:
-                cands = vc.get("candidates") or []
-                total_cands = max(int(vc.get("total_candidate_count") or 0), len(cands))
-                truncated = 1 if vc.get("candidates_truncated") else 0
-                raw_roots = vc.get("narrowed_classes") or []
-                if not raw_roots and vc.get("narrowed_class") is not None:
-                    raw_roots = [str(vc["narrowed_class"])]
-                else:
-                    raw_roots = [str(r) for r in raw_roots]
-                raw_scopes_in = vc.get("narrowed_roots") or []
-                if raw_scopes_in:
-                    raw_scopes = [
-                        {
-                            "class_name": str(s["class_name"]),
-                            "subobject_offset": (
-                                int(s["subobject_offset"])
-                                if s.get("subobject_offset") is not None
-                                else None
-                            ),
-                        }
-                        for s in raw_scopes_in
-                    ]
-                else:
-                    raw_scopes = [
-                        {"class_name": name, "subobject_offset": None}
-                        for name in raw_roots
-                    ]
-                vcall_rows.append((
-                    int(vc["site_rva"]),
-                    int(vc["caller_rva"]),
-                    int(vc.get("slot_offset", 0)),
-                    int(vc.get("slot_index", 0)),
-                    str(vc["base_reg"]) if vc.get("base_reg") is not None else None,
-                    1 if vc.get("is_tail") else 0,
-                    str(vc.get("confidence", "SlotWide")),
-                    str(vc["narrowed_class"]) if vc.get("narrowed_class") is not None else None,
-                    json.dumps(raw_roots, separators=(",", ":")),
-                    json.dumps(raw_scopes, separators=(",", ":")),
-                    total_cands,
-                    truncated,
-                    json.dumps(cands, separators=(",", ":")),
-                ))
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO vcall_resolutions(
-                    site_rva, caller_rva, slot_offset, slot_index, base_reg,
-                    is_tail, confidence, narrowed_class, narrowed_classes_json,
-                    narrowed_roots_json, candidate_count, candidates_truncated, candidates_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                vcall_rows,
-            )
-
-            # 9. hook_audits
-            hook_rows: list[tuple[Any, ...]] = []
-            for ha in hook_audits_raw:
-                d5 = ha.get("detour_5b")
-                d14 = ha.get("detour_14b")
-                sig = ha.get("signature")
-                splits_prolog = bool(
-                    (d5 and (d5.get("unwind") or {}).get("splits_prolog"))
-                    or (d14 and (d14.get("unwind") or {}).get("splits_prolog"))
-                )
-                non_std_abi = bool(
-                    (d5 and (d5.get("liveness") or {}).get("has_non_standard_abi"))
-                    or (d14 and (d14.get("liveness") or {}).get("has_non_standard_abi"))
-                )
-                hook_rows.append((
-                    int(ha["target_rva"]),
-                    int(ha.get("target_va", image_base + int(ha["target_rva"]))),
-                    int(ha["func_primary_rva"]) if ha.get("func_primary_rva") is not None else None,
-                    1 if ha.get("is_mid_function") else 0,
-                    str(ha.get("overall_verdict", "NotApplicable")),
-                    str(ha["recommended_strategy"]) if ha.get("recommended_strategy") is not None else None,
-                    json.dumps(ha.get("export_names") or [], separators=(",", ":")),
-                    str(sig["pattern"]) if sig and sig.get("pattern") is not None else None,
-                    (1 if sig.get("is_unique") else 0) if sig is not None else None,
-                    int(sig["match_count"]) if sig and sig.get("match_count") is not None else None,
-                    str(d5["verdict"]) if d5 and d5.get("verdict") is not None else None,
-                    str(d14["verdict"]) if d14 and d14.get("verdict") is not None else None,
-                    len(d5.get("reloc_patches") or []) if d5 else 0,
-                    len(d14.get("reloc_patches") or []) if d14 else 0,
-                    len(d5.get("branch_hazards") or []) if d5 else 0,
-                    len(d14.get("branch_hazards") or []) if d14 else 0,
-                    1 if splits_prolog else 0,
-                    1 if non_std_abi else 0,
-                    json.dumps(ha, separators=(",", ":")),
-                ))
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO hook_audits(
-                    target_rva, target_va, func_primary_rva, is_mid_function,
-                    overall_verdict, recommended_strategy, export_names_json,
-                    signature_pattern, signature_is_unique, signature_match_count,
-                    detour_5b_verdict, detour_14b_verdict,
-                    reloc_5b_count, reloc_14b_count,
-                    branch_hazard_5b_count, branch_hazard_14b_count,
-                    splits_prolog, has_non_standard_abi, report_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                hook_rows,
-            )
 
         conn.executescript(INDEX_DDL)
         conn.execute("ANALYZE")
         conn.commit()
     except Exception:
-        conn.close()
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if conn is not None:
+            conn.close()
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
     else:
+        assert conn is not None and tmp_path is not None
         conn.close()
         try:
             os.replace(tmp_path, db_path)
@@ -910,24 +1209,30 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
             except OSError:
                 pass
             raise
+    finally:
+        fh.close()
+        if spill_vtables is not None:
+            spill_vtables.close()
+        if spill_hooks is not None:
+            spill_hooks.close()
 
     return {
-        "schema": schema,
+        "schema": schema_val,
         "binary_name": binary_name,
-        "image_base": image_base,
-        "image_base_hex": f"0x{image_base:x}",
+        "image_base": image_base_val,
+        "image_base_hex": f"0x{image_base_val:x}",
         "db_path": str(db_path),
         "counts": {
-            "symbols": len(sym_rows),
-            "functions": len(func_rows),
-            "call_edges": len(edge_rows),
-            "indirect_calls": len(ind_rows),
-            "classes": len(class_rows),
-            "vtables": len(vt_rows),
-            "vtable_slots": len(slot_rows),
-            "vcall_resolutions": len(vcall_rows),
-            "hook_audits": len(hook_rows),
-            "strings": len(string_rows),
+            "symbols": counters["symbols"],
+            "functions": counters["functions"],
+            "call_edges": counters["call_edges"],
+            "indirect_calls": counters["indirect_calls"],
+            "classes": counters["classes"],
+            "vtables": counters["vtables"],
+            "vtable_slots": counters["vtable_slots"],
+            "vcall_resolutions": counters["vcall_resolutions"],
+            "hook_audits": counters["hook_audits"],
+            "strings": counters["strings"],
         },
     }
 

@@ -1886,5 +1886,175 @@ class TestC2ScopeOdlBridge(unittest.TestCase):
         self._assert_strictly_zero_leak(res.stdout)
 
 
+class TestStreamingIngest(unittest.TestCase):
+    """Streaming (chunked) ingest: boundary splits, key order, failure atomicity."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp_dir = pathlib.Path(self._tmpdir.name)
+
+    def _write_bundle(self, bundle: dict[str, Any], name: str = "bundle.json", **dumps_kw: Any) -> pathlib.Path:
+        path = self.tmp_dir / name
+        path.write_text(json.dumps(bundle, **dumps_kw), encoding="utf-8")
+        return path
+
+    def test_stream_reader_tokens_split_across_chunks(self) -> None:
+        text = (
+            '{"n": 123456789, "neg": -1.5e+10, "t": true, "f": false, "z": null,'
+            ' "s": "caf\\u00e9 \\"q\\" \\\\ tab\\t snow \\u2603 raw: caf\u00e9 \u2603",'
+            ' "arr": [1, 22, 333], "obj": {"k": "v"}}'
+        )
+        expected = json.loads(text)
+        for chunk_size in (1, 2, 3, 5, 7, 64):
+            path = self.tmp_dir / f"reader_{chunk_size}.json"
+            path.write_bytes(text.encode("utf-8"))
+            with path.open("rb") as fh:
+                reader = cm_sql._JsonStreamReader(fh, chunk_size=chunk_size)
+                self.assertEqual(reader.parse_value(), expected, msg=f"chunk_size={chunk_size}")
+                reader.expect_eof()
+
+    def test_stream_reader_truncated_raises(self) -> None:
+        path = self.tmp_dir / "trunc.json"
+        path.write_text('{"a": 12', encoding="utf-8")
+        with path.open("rb") as fh:
+            reader = cm_sql._JsonStreamReader(fh, chunk_size=3)
+            with self.assertRaises(json.JSONDecodeError):
+                reader.parse_value()
+
+    def test_ingest_tiny_chunks_reordered_keys_unicode_and_escapes(self) -> None:
+        bundle = build_sample_callmap_bundle()
+        tricky = 'café \u2603 "quoted" \\ tab\tend'
+        bundle["functions"][0]["strings"] = [tricky]
+        reordered = dict(reversed(list(bundle.items())))
+        path = self._write_bundle(reordered, indent=3, ensure_ascii=False)
+        db_path = self.tmp_dir / "tiny.sqlite3"
+        old_chunk = cm_sql._STREAM_CHUNK_SIZE
+        cm_sql._STREAM_CHUNK_SIZE = 7
+        try:
+            out = cm_sql.ingest_bundle(path, db_path)
+        finally:
+            cm_sql._STREAM_CHUNK_SIZE = old_chunk
+        self.assertEqual(out["counts"]["functions"], len(bundle["functions"]))
+        self.assertEqual(out["counts"]["strings"], len(bundle["functions"][0]["strings"]) + 3)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute("SELECT value FROM strings WHERE func_rva = 4560").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row[0], tricky)
+
+    def test_ingest_missing_optional_sections(self) -> None:
+        bundle = build_sample_callmap_bundle()
+        for key in ("symbols", "hook_audits", "reloc", "hook_portfolio", "unwind", "merged_trace", "addrlib_validation", "contract_report"):
+            bundle.pop(key, None)
+        path = self._write_bundle(bundle)
+        db_path = self.tmp_dir / "minimal.sqlite3"
+        out = cm_sql.ingest_bundle(path, db_path)
+        self.assertEqual(out["counts"]["symbols"], 0)
+        self.assertEqual(out["counts"]["hook_audits"], 0)
+        self.assertEqual(out["counts"]["functions"], len(bundle["functions"]))
+
+    def test_ingest_truncated_file_preserves_existing_db(self) -> None:
+        bundle = build_sample_callmap_bundle()
+        good_path = self._write_bundle(bundle, "good.json")
+        db_path = self.tmp_dir / "keep.sqlite3"
+        cm_sql.ingest_bundle(good_path, db_path)
+        before = db_path.read_bytes()
+
+        trunc_path = self.tmp_dir / "truncated.json"
+        raw = good_path.read_bytes()
+        trunc_path.write_bytes(raw[: len(raw) // 2])
+        with self.assertRaises((json.JSONDecodeError, ValueError)):
+            cm_sql.ingest_bundle(trunc_path, db_path)
+        self.assertEqual(db_path.read_bytes(), before)
+        self.assertEqual(list(self.tmp_dir.glob(f".{db_path.name}.*.tmp")), [])
+
+    def test_ingest_vtable_fallback_from_classes_both_key_orders(self) -> None:
+        full_vtables = build_sample_callmap_bundle()["vtables"]
+        for label, reverse in (("canonical", False), ("reversed", True)):
+            bundle = build_sample_callmap_bundle()
+            bundle["vtables"] = []
+            bundle["rtti_summary"]["vtable_count"] = 0
+            for cls in bundle["classes"]:
+                cls["vtables"] = [vt for vt in full_vtables if vt["class_name"] == cls["demangled_name"]]
+            if reverse:
+                bundle = dict(reversed(list(bundle.items())))
+            path = self._write_bundle(bundle, f"fallback_{label}.json")
+            db_path = self.tmp_dir / f"fallback_{label}.sqlite3"
+            out = cm_sql.ingest_bundle(path, db_path)
+            self.assertEqual(out["counts"]["vtables"], 3, msg=label)
+            self.assertEqual(out["counts"]["vtable_slots"], 4, msg=label)
+
+    def _parse_counting_decodes(self, text: str, chunk_size: int) -> tuple[Any, int]:
+        class CountingDecoder:
+            def __init__(self) -> None:
+                self.inner = json.JSONDecoder()
+                self.count = 0
+
+            def raw_decode(self, doc: str, idx: int = 0) -> Any:
+                self.count += 1
+                return self.inner.raw_decode(doc, idx)
+
+        path = self.tmp_dir / f"counting_{chunk_size}_{len(text)}.json"
+        path.write_text(text, encoding="utf-8")
+        counter = CountingDecoder()
+        with path.open("rb") as fh:
+            reader = cm_sql._JsonStreamReader(fh, chunk_size=chunk_size)
+            reader._decoder = counter
+            value = reader.parse_value()
+        return value, counter.count
+
+    def test_large_value_decode_attempts_grow_logarithmically(self) -> None:
+        # Work must be bounded: attempts grow with log(size), not linearly,
+        # when one value spans many tiny chunks (no wall-clock involved).
+        counts = []
+        for n in (20000, 160000):
+            text = '{"items": [' + ",".join(str(i) for i in range(n)) + "]}"
+            value, count = self._parse_counting_decodes(text, chunk_size=32)
+            self.assertEqual(value["items"][-1], n - 1)
+            self.assertEqual(len(value["items"]), n)
+            counts.append(count)
+        self.assertLess(counts[0], 60)
+        self.assertLessEqual(counts[1], counts[0] + 6)
+
+    def test_early_syntax_error_in_long_input_fails_in_few_attempts(self) -> None:
+        text = '{"a": @' + "1" * 300000 + "}"
+        path = self.tmp_dir / "early_error.json"
+        path.write_text(text, encoding="utf-8")
+
+        class CountingDecoder:
+            def __init__(self) -> None:
+                self.inner = json.JSONDecoder()
+                self.count = 0
+
+            def raw_decode(self, doc: str, idx: int = 0) -> Any:
+                self.count += 1
+                return self.inner.raw_decode(doc, idx)
+
+        counter = CountingDecoder()
+        with path.open("rb") as fh:
+            reader = cm_sql._JsonStreamReader(fh, chunk_size=32)
+            reader._decoder = counter
+            with self.assertRaises(json.JSONDecodeError):
+                reader.parse_value()
+        self.assertLessEqual(counter.count, 40)
+
+    def test_ingest_rejects_duplicate_top_level_key_preserving_db(self) -> None:
+        good_path = self._write_bundle(build_sample_callmap_bundle(), "dup_good.json")
+        db_path = self.tmp_dir / "dup_keep.sqlite3"
+        cm_sql.ingest_bundle(good_path, db_path)
+        before = db_path.read_bytes()
+
+        raw = good_path.read_text(encoding="utf-8")
+        dup_path = self.tmp_dir / "dup_key.json"
+        dup_path.write_text('{"schema": "callmap.v1", ' + raw[1:], encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            cm_sql.ingest_bundle(dup_path, db_path)
+        self.assertIn("duplicate top-level key", str(ctx.exception))
+        self.assertEqual(db_path.read_bytes(), before)
+        self.assertEqual(list(self.tmp_dir.glob(f".{db_path.name}.*.tmp")), [])
+
+
 if __name__ == "__main__":
     unittest.main()
