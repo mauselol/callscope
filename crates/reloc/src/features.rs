@@ -105,6 +105,9 @@ pub(crate) struct FunctionFeatures {
     /// Compact 256-bit four-lane digest over unmasked raw chunk bytes (detects identical code
     /// even when PE headers such as `TimeDateStamp` change).
     pub exact_digest: [u64; 4],
+    /// Hash of opcodes, registers and large constants. Unlike `masked_digest` it ignores field
+    /// offsets, vtable slots and other small numbers, which shift when a class grows.
+    pub shape_hash: u64,
     pub mnemonic_hist: Box<[(u16, u32)]>,
     pub mnemonic_bigrams: Box<[(u32, u32)]>,
     pub intra_branch_count: u32,
@@ -333,6 +336,7 @@ fn extract_function_features(
     let mut raw_mnems: Vec<u16> = Vec::new();
     let mut raw_bigrams: Vec<u32> = Vec::new();
     let mut raw_constants: Vec<u64> = Vec::new();
+    let mut shape_hash = 0xcbf2_9ce4_8422_2325u64;
 
     for &chunk in &func.chunks {
         let Some(bytes) = pe.slice_rva(chunk.start, chunk.len() as usize) else {
@@ -365,6 +369,16 @@ fn extract_function_features(
             }
             prev_mnem = Some(m_id);
 
+            let mut mix = |v: u64| {
+                shape_hash = (shape_hash ^ v).wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(29);
+            };
+            mix(m_id.into());
+            for op in 0..insn.op_count() {
+                mix(insn.op_kind(op) as u64);
+                mix(insn.op_register(op) as u64);
+            }
+            mix(((insn.memory_base() as u64) << 32) | insn.memory_index() as u64);
+
             // Extract non-trivial immediate constants (excluding stack-frame rsp adjustments & ret imm).
             let is_stack_frame_arith = matches!(mnem, Mnemonic::Add | Mnemonic::Sub)
                 && insn.op_count() >= 1
@@ -387,6 +401,9 @@ fn extract_function_features(
                     if let Some(val) = raw {
                         if !is_trivial_constant(val) {
                             raw_constants.push(val);
+                        }
+                        if val > 0xFFFF {
+                            shape_hash = (shape_hash ^ val).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                         }
                     }
                 }
@@ -505,6 +522,7 @@ fn extract_function_features(
         masked_hash,
         masked_digest,
         exact_digest,
+        shape_hash,
         mnemonic_hist,
         mnemonic_bigrams,
         intra_branch_count,
